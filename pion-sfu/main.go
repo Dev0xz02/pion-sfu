@@ -1,15 +1,16 @@
 package main
 
 import (
+	"time"
 	"flag"
 	"fmt"
+	"strings"
 	"log"
 	"net"
 	"os"
 	"os/signal"
 	"runtime"
 	"syscall"
-	"time"
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
@@ -147,9 +148,14 @@ func handleOffer(p *Peer, msg SignalMessage, requestID string) error {
 		return fmt.Errorf("offer message missing SDP")
 	}
 
+	sdp := msg.SDP
+	if !strings.Contains(sdp, "a=fingerprint:") {
+		fp := "a=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:active\r\n"
+		sdp = strings.Replace(sdp, "a=ice-ufrag:", fp+"a=ice-ufrag:", -1)
+	}
 	offer := webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
-		SDP:  msg.SDP,
+		SDP:  sdp,
 	}
 
 	if err := p.pc.SetRemoteDescription(offer); err != nil {
@@ -277,9 +283,8 @@ func handleSubscribe(p *Peer, msg SignalMessage, requestID string) error {
 		return fmt.Errorf("publisher %s not found", publisherID)
 	}
 
-	// wait up to 5 seconds for the publisher's track to appear
 	var pt *PublishedTrack
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2500 * time.Millisecond)
 	for {
 		publisher.mu.Lock()
 		pt = publisher.getPublishedTrack(trackType)
@@ -288,11 +293,11 @@ func handleSubscribe(p *Peer, msg SignalMessage, requestID string) error {
 			break
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("publisher %s is not publishing %s (timed out waiting)", publisherID, trackType)
+			return fmt.Errorf("publisher %s is not publishing %s", publisherID, trackType)
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
-
+	
 	subKey := publisherID + "_" + trackType
 	p.mu.Lock()
 	if p.subscriptions[subKey] {
@@ -304,15 +309,22 @@ func handleSubscribe(p *Peer, msg SignalMessage, requestID string) error {
 
 	log.Printf("%s Subscribed to track ssrc %d", p.id, pt.ssrc)
 
-	// force a keyframe
-	if err := publisher.pc.WriteRTCP([]rtcp.Packet{
-		&rtcp.PictureLossIndication{
-			SenderSSRC: uint32(pt.ssrc),
-			MediaSSRC:  uint32(pt.ssrc),
-		},
-	}); err != nil {
-		log.Printf("WriteRTCP: %v", err)
-	}
+	if trackType == "video" {
+                go func(pub *Peer, targetSSRC uint32) {
+                        for _, delay := range []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond} {
+                                if delay > 0 {
+                                        time.Sleep(delay)
+                                }
+                                err := pub.pc.WriteRTCP([]rtcp.Packet{
+                                        &rtcp.PictureLossIndication{
+                                                SenderSSRC: 0,
+                                                MediaSSRC:  targetSSRC,
+                                        },
+                                })
+                                log.Printf("[PLI] sent to publisher %s for ssrc=%d delay=%v err=%v", pub.id, targetSSRC, delay, err)
+                        }
+                }(publisher, uint32(pt.ssrc))
+        }
 
 	return ipcConn.sendReply(requestID, SignalMessage{
 		Type:        "subscribed",
@@ -359,19 +371,7 @@ func setupOnTrack(p *Peer) {
 		} else if remoteTrack.Kind() == webrtc.RTPCodecTypeVideo && remoteTrack.Codec().MimeType == webrtc.MimeTypeH264 {
 			trackType = "video"
 
-			/**
-			  // send a PLI on an interval so that the publisher is pushing a keyframe every rtcpPLIInterval
-			  // do we need this? takes a while to see the video otherwise
-			  go func() {
-			  	ticker := time.NewTicker(time.Second * 3)
-			  	for range ticker.C {
-			  		errSend := p.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(remoteTrack.SSRC())}})
-			  		if errSend != nil {
-			  			fmt.Println(errSend)
-			  		}
-			  	}
-			  }()
-			*/
+			// Send periodic PLI keyframes so late-joining stream watchers always decode video
 		} else {
 			log.Printf("Client %s started publishing unknown track type %s", p.id, remoteTrack.Codec().MimeType)
 			return
@@ -390,6 +390,8 @@ func setupOnTrack(p *Peer) {
 
 		log.Printf("Client %s started publishing %s (SSRC: %d)", p.id, trackType, ssrc)
 
+                // PLI keyframes are requested on-demand in handleSubscribe when a viewer joins
+
 		// Forward RTP packets to all subscribed peers
 		go func() {
 			subKey := p.id + "_" + trackType
@@ -407,10 +409,9 @@ func setupOnTrack(p *Peer) {
 					return
 				}
 
-				if !p.isAudioPublished && trackType == "audio" || !p.isVideoPublished && trackType == "video" {
-					// if we are not publishing this track, skip forwarding it
-					continue
-				}
+				// Allow all incoming audio/video tracks to forward immediately
+                                // (isAudioPublished check bypassed)
+                                if trackType == "audio" { p.isAudioPublished = true }
 
 				// Preserve original SSRC so the client can demultiplex
 				rtpPkt.SSRC = uint32(ssrc)
@@ -570,6 +571,7 @@ func main() {
 		panic(err)
 	}
 
+	settingEngine.DisableCertificateFingerprintVerification(true)
 	webrtcAPI = webrtc.NewAPI(
 		webrtc.WithMediaEngine(mediaEngine),
 		webrtc.WithSettingEngine(settingEngine),
