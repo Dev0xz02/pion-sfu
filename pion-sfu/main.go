@@ -392,7 +392,12 @@ func setupOnTrack(p *Peer) {
 
 		if trackType == "video" {
 			go func(pub *Peer, targetSSRC uint32, stopCh chan struct{}) {
-				ticker := time.NewTicker(2 * time.Second)
+				// Send initial PLI to start stream
+				_ = pub.pc.WriteRTCP([]rtcp.Packet{
+					&rtcp.PictureLossIndication{SenderSSRC: 0, MediaSSRC: targetSSRC},
+				})
+				// Send periodic REMB at 4 Mbps so sender BWE ramps up on LAN without PLI resets
+				ticker := time.NewTicker(1 * time.Second)
 				defer ticker.Stop()
 				for {
 					select {
@@ -400,9 +405,9 @@ func setupOnTrack(p *Peer) {
 						return
 					case <-ticker.C:
 						_ = pub.pc.WriteRTCP([]rtcp.Packet{
-							&rtcp.PictureLossIndication{
-								SenderSSRC: 0,
-								MediaSSRC:  targetSSRC,
+							&rtcp.ReceiverEstimatedMaximumBitrate{
+								Bitrate: 4000000,
+								SSRCs:   []uint32{targetSSRC},
 							},
 						})
 					}
