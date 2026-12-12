@@ -390,6 +390,34 @@ func setupOnTrack(p *Peer) {
 
 		log.Printf("Client %s started publishing %s (SSRC: %d)", p.id, trackType, ssrc)
 
+		if trackType == "video" {
+			go func(pub *Peer, targetSSRC uint32, stopCh chan struct{}) {
+				ticker := time.NewTicker(2 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopCh:
+						return
+					case <-ticker.C:
+						_ = pub.pc.WriteRTCP([]rtcp.Packet{
+							&rtcp.PictureLossIndication{
+								SenderSSRC: 0,
+								MediaSSRC:  targetSSRC,
+							},
+						})
+					}
+				}
+			}(p, uint32(ssrc), pt.stop)
+		}
+
+		go func() {
+			for {
+				if _, _, err := receiver.ReadRTCP(); err != nil {
+					return
+				}
+			}
+		}()
+
                 // PLI keyframes are requested on-demand in handleSubscribe when a viewer joins
 
 		// Forward RTP packets to all subscribed peers
@@ -557,17 +585,8 @@ func main() {
 	// }
 	// interceptorRegistry.Add(intervalPliFactory)
 
-	// Use the default set of Interceptors
-	//if err = webrtc.RegisterDefaultInterceptors(mediaEngine, interceptorRegistry); err != nil {
-	//	panic(err)
-	//}
-
-	// We want TWCC in case the subscriber supports it
-	if err = webrtc.ConfigureTWCCSender(mediaEngine, interceptorRegistry); err != nil {
-		panic(err)
-	}
-
-	if err = webrtc.ConfigureRTCPReports(interceptorRegistry); err != nil {
+	// Use the default set of Interceptors (NACK + RTCP Reports + TWCC)
+	if err = webrtc.RegisterDefaultInterceptors(mediaEngine, interceptorRegistry); err != nil {
 		panic(err)
 	}
 
@@ -627,7 +646,16 @@ func main() {
 			ipcConn.conn = nil
 			ipcConn.mu.Unlock()
 
-			log.Println("Node.js client disconnected")
+			log.Println("Node.js client disconnected. Waiting 15s grace period before peer cleanup...")
+			time.Sleep(15 * time.Second)
+			ipcConn.mu.Lock()
+			reconnected := (ipcConn.conn != nil)
+			ipcConn.mu.Unlock()
+			if reconnected {
+				log.Println("Node.js client reconnected during grace period; preserving active peers.")
+				return
+			}
+			log.Println("Grace period expired without Node.js reconnection; cleaning up all peers...")
 
 			// clean up all peers when the nodejs client disconnects
 			// todo: or should we just let them continue in case theres a problem with our signaling node process
